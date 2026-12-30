@@ -2270,15 +2270,17 @@ int main() {
             strstr(lv_label_get_text(sat::sv.cap2), "GOES in Earth's shadow"), "dark frame skipped, shadow captioned");
     }
     sat::img_view_close();
-    // ---- UI-60 the Moon: NASA Dial-A-Moon
+    // ---- UI-60 the Moon: NASA SVS's frame for this hour (UI-60c: the address is built, the phase computed)
     {
       const int64_t hr = (int64_t) floor(sat_host_now / 3600) * 3600;
-      char key[48];
-      { time_t tt = (time_t) hr; struct tm g; gmtime_r(&tt, &g); strftime(key, sizeof(key), "api/dialamoon/%Y-%m-%dT%H:00", &g); } printf("moon view asks %s\n", key);
-      host_http_bodies[key] = "{\"image\":{\"id\":1,\"url\":\"https://svs.gsfc.nasa.gov/vis/a000000/a005500/a005587/frames/730x730_1x1_30p/moon.6501.jpg\","
-                              "\"width\":730,\"height\":730},\"image_highres\":{\"url\":\"x.tif\"},\"su_image\":{\"url\":\"https://svs.gsfc.nasa.gov/vis/a000000/a005500/a005588/frames/730x730_1x1_30p/moon.6501.jpg\"},"
-                              "\"time\":\"2026-09-28T20:00\",\"phase\":94.27,\"obscuration\":0,\"age\":17.69,\"diameter\":1923.2,\"distance\":372667,\"posangle\":340.21}";
-      host_http_bodies["a005587/frames/730x730_1x1_30p/moon.6501.jpg"] = slurp(HOST_DIR "/fixtures/moon_test.jpg");
+      char key[96];
+      {
+        time_t tt = (time_t) hr; struct tm g; gmtime_r(&tt, &g);
+        CHECK(g.tm_year + 1900 == 2026, "moon test runs in 2026 (set 5587), not %d", g.tm_year + 1900);
+        snprintf(key, sizeof(key), "a005500/a005587/frames/730x730_1x1_30p.jpg/_jcr_content/items/moon.%04d.jpg", g.tm_yday * 24 + g.tm_hour + 1);
+      }
+      printf("moon view asks %s\n", key);
+      host_http_bodies[key] = slurp(HOST_DIR "/fixtures/moon_test.jpg");
       key_moon_json = key;
       sat::select_object(sat::K_MOON, 0);
       CHECK(!lv_obj_has_flag(sat::ui.card_img_btn, LV_OBJ_FLAG_HIDDEN) && !strcmp(lv_label_get_text(sat::ui.card_img_lbl), "Image"),
@@ -2297,13 +2299,16 @@ int main() {
       const auto &mi = sat::live.img[IMG_MOON];
       printf("moon image: ok %d err '%s' phase %.1f age %.1f dist %.0f obs %.0f (hr %lld) su %d\n", mi.ok, mi.err, mi.phase, mi.age,
              mi.dist_km, mi.obs, (long long) hr, mi.south_up);
-      CHECK(mi.ok && sat::live.img_px[IMG_MOON] && fabs(mi.phase - 94.27f) < 0.01f && mi.obs == (double) hr && !mi.south_up,
-            "moon image decoded");
+      const float want_phase = sat::astro::compute((double) hr, sat::config().lat, sat::config().lon, sat::config().alt_m).moon_illum * 100.0f;
+      CHECK(mi.ok && sat::live.img_px[IMG_MOON] && fabs(mi.phase - want_phase) < 0.01f && mi.age >= 0 && mi.age < 29.6f &&
+            mi.dist_km > 356000 && mi.dist_km < 407000 && mi.obs == (double) hr && !mi.south_up, "moon image decoded");
       sat::img_view_update(sat_host_now);
       lv_obj_invalidate(lv_screen_active()); lv_refr_now(disp);
       printf("moon view: \"%s\" / \"%s\"\n", lv_label_get_text(sat::sv.cap1), lv_label_get_text(sat::sv.cap2));
-      CHECK(strstr(lv_label_get_text(sat::sv.cap1), "94% lit, 17.7 days old, 372,667 km away") && strstr(lv_label_get_text(sat::sv.cap2), "north up"),
-            "moon view captions");
+      char want_cap[48];
+      snprintf(want_cap, sizeof(want_cap), "%.0f%% lit, %.1f days old, ", mi.phase, mi.age);
+      CHECK(strstr(lv_label_get_text(sat::sv.cap1), want_cap) && strstr(lv_label_get_text(sat::sv.cap1), "km away") &&
+            strstr(lv_label_get_text(sat::sv.cap2), "north up"), "moon view captions");
       save_ppm(OUT_DIR "/renders/r9_moonview.ppm");
       {  // UI-87: the eclipse view, at the real geometry of two real eclipses
         auto utc = [](int y, int mo, int d, int h, int mi) {
@@ -2345,18 +2350,31 @@ int main() {
       }
       host_last_url.clear();
       sat::net::do_image(IMG_MOON);  // same hour: the JPEG is not fetched again
-      CHECK(host_last_url.find("dialamoon") != std::string::npos, "moon repeat skipped (%s)", host_last_url.c_str());
+      CHECK(host_last_url.empty(), "moon repeat skipped (%s)", host_last_url.c_str());
+      sat::net::img_have[IMG_MOON] = -1;  // fetch the frame again
       host_http_close_kept = true;  // 4.5.33: the server dropped the kept connection meanwhile
       sat::net::do_image(IMG_MOON);
       sat::tick();
       CHECK(!host_http_close_kept && sat::live.img[IMG_MOON].ok, "moon: a closed kept connection is replaced (%s)",
             sat::live.img[IMG_MOON].err);
+      {  // UI-60c: a year with no built-in set: its id is read from NASA's page for the other set
+        namespace net = sat::net;
+        host_http_bodies["moon-phase-and-libration-2028-south-up/"] =
+            std::string(5000, ' ') + "orientation. (There is also a <a href=\"https://svs.gsfc.nasa.gov/5801\">north-up version of this page</a>.)";
+        host_http_bodies["moon-phase-and-libration-2028/"] = "<p>no link here</p>";
+        CHECK(net::moon_set_id(2028, false, sat_host_now) == 5801, "moon set 2028 north read from the south-up page");
+        CHECK(net::moon_set_id(2028, true, sat_host_now) == 0, "moon set 2028 south: no link, none");
+        CHECK(net::moon_set_id(2026, true, sat_host_now) == 5588 && net::moon_set_id(2027, false, sat_host_now) == 5691, "moon sets built in");
+        host_http_bodies.erase("moon-phase-and-libration-2028-south-up/");
+        host_http_bodies.erase("moon-phase-and-libration-2028/");
+      }
       sat::img_view_close();
     }
     {  // NASA unreachable with the Moon viewer open: it asks again every IMG_RETRY_S, however long the viewer stays
       namespace net = sat::net;
       const std::string saved = host_http_bodies[key_moon_json];
       host_http_bodies.erase(key_moon_json);
+      sat::net::img_have[IMG_MOON] = -1;  // the frame is not showing yet (a repeat of the hour asks nothing)
       sat::img_view_open_now(IMG_MOON);
       int asks = 0;
       const double t0 = sat_host_now;
@@ -2550,6 +2568,7 @@ int main() {
     }
     {  // UI-61d: the photos are built in: Venus again with no network body at all
       host_http_bodies.erase("Venus-real_color.jpg");
+      run_jobs();  // jobs queued by earlier tests (the Sun's) run now, not under the Venus check
       host_last_url.clear();
       sat::net::img_have[sat::net::IMG_PLANET] = -1;
       sat::img_req[sat::net::IMG_PLANET] = {};

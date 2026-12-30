@@ -1,7 +1,7 @@
 # Sky Tracker — Design Requirements (rev 4.5)
 
 ## Changes in rev 4.5
-- 4.6.65 (unreleased): the ISS and Tiangong pass line on the map is dashed instead of solid (UI-24).
+- 4.6.65 (unreleased): the ISS and Tiangong pass line on the map is dashed instead of solid (UI-24). the Poker Flat camera loads again (it said "No picture named by the camera"): the unit's secure connection to its site failed; a failed connection is now tried again with TLS 1.2 only (NET-17b). when the camera cannot be reached the viewer says so (UI-75). the Moon picture loads again ("could not reach NASA"): NASA retired the service the unit asked for the picture; the unit now finds the hour's picture in NASA's yearly set itself and works out the phase, age and distance (UI-60c).
 - 4.6.64 (released): a Starship catch animation, after the real one: a ship comes in tilted on a diagonal, tail-first on a thin pale plume, straightens and drops beside the tower while its two arms close round it, with steam as the engines cut (Play Starship Catch Animation, web page only; UI-93). a picture download no longer fails part way for lack of internal RAM (the decoder's and the network task's stacks are smaller) (NET-16d). the hourly firmware check waits for a download in progress instead of cutting it off (NET-14). more free internal RAM (20 -> 33 KB) by keeping the Wi-Fi driver out of IRAM (NET-19). the Moon picture loads again: NASA's server now accepts only TLS 1.3 and the firmware spoke only TLS 1.2 ("could not reach NASA"); TLS 1.3 is on (NET-17). the axolotl's eaten things regrow on the map only after it has swum off the screen (they came back while it was still leaving) (UI-91). a picture that could not be fetched ("could not reach NASA") is asked for again after 15 s while the viewer or a card is open, not 90 s: the viewer closes after a minute untouched, so it never got a second try (UI-59g). the UFO stays until its last line has been on screen for over two seconds, before it flies off (UI-90). the planet parade alert and its card say which planets are in it (UI-43). what the UFO beams up starts at the size it had on the map and does not jump (UI-90). the black-and-white pictures on the On this day cards (14 of 106: Gagarin, Earthrise, Luna 3, Mariner 9 ...) load: the ROM's JPEG decoder takes colour only, so a private copy of the newer one decodes the greyscale files (UI-77b). Mariner 9's card shows the spacecraft, not a grey Mars photo that looked like an asteroid (UI-77b). an event or launch card has a "QR code" button instead of a 120 px code (3 px a module cannot be scanned on this screen, even with a white margin): it opens the code on a white screen, 424 px, closing on a tap or after a minute (UI-80d). The Sky, Satellites and ISS entities are on the web page only, no longer sent to Home Assistant (NET-1b). A Starship launch card says when its upper stage is to be caught by the tower, and the catch scene plays at the time Launch Library gives for the attempt (UI-94).
 - 4.6.63 (released): an axolotl and Audrey (a man-eating plant) visit the map with the octopus, the dinosaur, the UFO and the cat: a visit in six each (UI-91, UI-92). the Moon no longer shows outside the sky disc as it rises or sets: the rim mask followed the Moon's last place, not its new one (UI-6b). Every critter paints a little faster (the soft-edged line primitive skips a square root and a division a pixel). the Moon-near-a-planet-or-star alert ("Moon near Regulus this morning") opens a details card saying when they are closest, how far apart, and what the star is (constellation, magnitude, distance, a fact) (UI-49b).
 - 4.6.62 (released): a value that changes on the screen crossfades (the old text fades out, the new one fades in over half a second): the layer counts on the right (SAT, SL, GEO) and the almanac lines (Sun and Moon rise and set, the Moon phase), as the clock and the alerts already did (UI-88). When the cat destroys the disc the layer counts crossfade to zero and back as it returns (UI-90). The cat's beams are drawn along their whole length (the redraw box covered only their ends, so the disc seemed to blow up before the beam reached it); the visit log says which shot lands on what. The On this day card's picture is asked for at the front of the network queue (it waited behind the background refreshes), the card's "Loading the picture..." line goes as soon as the picture starts to arrive (it stayed up to 1.6 s under a picture that was already showing), and closing the card while the picture is arriving no longer frees the buffer the download is writing to (UI-77b).
@@ -1209,15 +1209,26 @@ UI-59a Picture progress: http_stream reports bytes read and Content-Length (net:
        300x10 bar (orange on navy) under it; with a picture showing, the caption ends
        "- updating 26%". Without a Content-Length only KB are shown.
 UI-60  The Moon now: "Moon image" (bottom left of the Moon card; the same button as the
-       Sun's, relabelled) opens the picture screen with "The Moon now". Source: NASA SVS
-       Dial-A-Moon, api/dialamoon/<UTC hour> (~2 KB JSON: image.url, su_image.url when the
-       observer is south of the equator, phase, age, distance), then the 730 px baseline
-       JPEG (~110 KB, into a 256 KB PSRAM buffer). A rendering from LRO maps for that hour
+       Sun's, relabelled) opens the picture screen with "The Moon now". Source: NASA SVS's
+       Moon Phase and Libration set for the year (the frames Dial-A-Moon showed), the frame of
+       the UTC hour (UI-60c), south-up when the observer is south of the equator: the 730 px
+       baseline JPEG (~110 KB, into a 256 KB PSRAM buffer). A rendering from LRO maps for that hour
        as seen from Earth's centre (no camera photographs the Moon continuously). Decoded
        by the ROM's TJpgDec (tracker-common tracker_jpg.h, host tests: ChaN's later release from LVGL) at
        full size, averaged 2x2 to 365 px and cropped to 360. Captions: "94% lit, 17.7
        days old, 372,667 km away" / "NASA Dial-A-Moon for 20:00, north up". Same request
        rules as the Sun (10 min, 90 s after a failure); the same hour is not fetched twice.
+UI-60c NASA retired the Dial-A-Moon API (svs.gsfc.nasa.gov/api/dialamoon) in December 2026: it redirects to
+       the SVS home page, and the year's hourly table (mooninfo_YYYY.json) is gone with it. The frame is fetched
+       straight from https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a00NN00/a00NNNN/frames/
+       730x730_1x1_30p.jpg/_jcr_content/items/moon.FFFF.jpg, NNNN the year's set (north-up or south-up) and FFFF the
+       hour of the year + 1 (frame 1 is 1 January 00:00 UT; 8760 frames, 8784 in a leap year). Sets built in:
+       2026 5587 / 5588, 2027 5691 / 5692. Another year's set is read from NASA's page for the other set
+       (science.nasa.gov/svs/moon-phase-and-libration-YYYY, "-south-up" for the south set), which links it as
+       '<a href="https://svs.gsfc.nasa.gov/NNNN">north-up version' (or "south-up version"); the page (~420 KB) is
+       streamed and scanned, not kept; a year not found says "NASA has no Moon pictures for YYYY yet" and is asked
+       for again after an hour. The caption's phase (% lit), age (since the last new Moon) and distance (geocentric)
+       are computed (sky_math.h), not NASA's.
 UI-59b Picture tabs: Sun (72), Moon (72), Planets (104) and Alaska (80) along
        the top at y 10, 36 high; the one showing is navy with orange text; Close stays at 376,10.
        ALASKA tab (the old UAF tab, renamed): the same layout as Planets, with a strip of two big chips (130x62)
@@ -1898,6 +1909,12 @@ NET-17 TLS 1.3 is enabled (CONFIG_MBEDTLS_SSL_PROTO_TLS1_3, with SSL_KEEP_PEER_C
        picture) answers a TLS 1.2 hello with a "protocol version" alert (mbedtls -0x7780, "could not reach NASA"). The other hosts
        still talk 1.2. Checked: the Moon picture loads, the main task's stack peak is unchanged (6.5 KB), internal RAM free was
        17 KB at the viewer open (was 23 to 26 KB).
+NET-17b With TLS 1.3 on, the client hello offers RSA-PSS signatures (1.3 needs them for RSA certificates). A host that speaks only
+       TLS 1.2 may pick one for its key exchange: allsky.gi.alaska.edu (Poker Flat, UI-75) signs with 0x0806 (rsa_pss_rsae_sha512),
+       which mbedTLS's 1.2 client does not take ("Server used unsupported value in SigAlg extension 0x0806", -0x6600). In
+       http_stream the try after a failed new connection is TLS 1.2 only (tls_version, no PSS offered); a host that connected that
+       way stays TLS 1.2 only (one host remembered) until a connection to it fails, so the 10 s camera poll does not pay a failed
+       handshake each time. Hosts that need 1.3 (NASA SVS) are tried with 1.3 first and again on the third try.
 NET-16c The Earth and region downloads need ~1.5 MB of PSRAM at once (JPEG buffer + the box filter's sums). PSRAM free had shrunk to
        ~1.2 MB ("picture 2: out of memory"), 360 KB of it the Planets tab's picture buffers kept after the viewer closed. They are
        freed when the viewer closes (unless a picture job is running); the JPEG buffer is 768 KB, else 640 or 512 KB (the Earth
