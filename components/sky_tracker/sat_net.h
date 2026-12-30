@@ -529,7 +529,7 @@ struct ImageInfo {
   bool fresh = false;   // new pixels in img_work_buf, not yet copied by the loop
   char err[48] = "";
   uint32_t seq = 0;     // attempts finished (the loop waits for this to move)
-  float phase = NAN, age = NAN, dist_km = NAN;  // Moon: % lit, days, km (Dial-A-Moon)
+  float phase = NAN, age = NAN, dist_km = NAN;  // Moon: % lit, days, km (computed, UI-60c)
   bool south_up = false;                         // Moon: the southern-hemisphere view
   int planet = -1;                               // IMG_PLANET: which planet
   bool shadow = false;                           // Sun: newer frames dark (the satellite in Earth's shadow)
@@ -644,6 +644,11 @@ struct KeptConn {
   char host[64] = "";
 };
 inline KeptConn kept;
+// NET-17b: with TLS 1.3 on, the handshake offers RSA-PSS signatures (1.3 needs them), and a server that speaks only
+// TLS 1.2 may pick one (allsky.gi.alaska.edu signs with 0x0806, rsa_pss_rsae_sha512), which mbedTLS's 1.2 code does
+// not take ("Server used unsupported value in SigAlg extension", -0x6600). A connection that fails is tried again
+// with TLS 1.2 only (no PSS offered), and a host that worked that way keeps it.
+inline char tls12_host[64] = "";
 inline void kept_drop() {
   if (kept.h) {
     esp_http_client_close(kept.h);
@@ -668,7 +673,8 @@ inline HttpResult http_stream(const char *url, const char *what, const std::func
   http_last_modified[0] = 0;
   const int64_t t0 = net_us();
   int64_t sink_us = 0, t_hdr = 0;
-  bool reused = false;
+  bool reused = false, tls12 = strcmp(tls12_host, host) == 0, try12 = false;
+  int failed = 0;  // fresh connections that failed
   ESP_LOGI(TAG, "%s: GET %s", what, url);  // NET-13: every request's URL, at INFO
   for (int attempt = 0; attempt < 3; attempt++) {
     reused = kept.h != nullptr && strcmp(kept.host, host) == 0;
@@ -686,6 +692,9 @@ inline HttpResult http_stream(const char *url, const char *what, const std::func
       c.buffer_size_tx = 1024;
       c.keep_alive_enable = true;
       c.event_handler = http_event;
+      try12 = tls12 || failed == 1;  // NET-17b: the try after a failed connection is TLS 1.2 only
+      if (try12)
+        c.tls_version = ESP_HTTP_CLIENT_TLS_VER_TLS_1_2;
       c.user_agent = "SkyTracker/4.6 (https://github.com/akcoder/sky-tracker; ESPHome firmware)";  // Wikimedia asks for an agent with a contact (UI-77b)
       kept.h = esp_http_client_init(&c);
       if (kept.h == nullptr) {
@@ -705,6 +714,11 @@ inline HttpResult http_stream(const char *url, const char *what, const std::func
       kept_drop();
       if (reused)
         continue;  // the server had closed the kept connection: a new one at once
+      failed++;
+      if (tls12) {  // the host may have dropped 1.2: forget it, so a later try offers 1.3 again
+        tls12_host[0] = 0;
+        tls12 = false;
+      }
       if (attempt < 2) {  // NET-11: a lost DNS answer or a refused connect: again after a second
         ESP_LOGW(TAG, "%s: connect failed (%s); retrying (%s)", what, esp_err_to_name(err), url);
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -713,6 +727,11 @@ inline HttpResult http_stream(const char *url, const char *what, const std::func
       ESP_LOGW(TAG, "%s: connect failed (%s) (%s)", what, esp_err_to_name(err), url);
       dns_failed = true;
       return res;
+    }
+    if (try12 && !tls12) {
+      ESP_LOGI(TAG, "%s: TLS 1.2 only for %s (NET-17b)", what, host);
+      snprintf(tls12_host, sizeof(tls12_host), "%s", host);
+      tls12 = true;
     }
     t_hdr = net_us();
     if (dl_track) {  // UI-59/60: download progress for the picture screen
@@ -3200,10 +3219,65 @@ inline const char *sun_image(ImageInfo &info, uint16_t *work, char *e, size_t en
   }
   return "the satellite is in Earth's shadow";
 }
-// UI-60: NASA SVS Dial-A-Moon for this hour: the Moon as seen from Earth's centre (phase,
-// libration, size and tilt), rendered from Lunar Reconnaissance Orbiter data. A small JSON
-// names the frame (and a south-up copy for the southern hemisphere); the 730 px JPEG
-// (~110 KB) is decoded by the ROM's TJpgDec and averaged 2x2 to IMG_PX.
+// UI-60: NASA SVS's Moon for this hour: the Moon as seen from Earth's centre (phase, libration, size and tilt), rendered
+// from Lunar Reconnaissance Orbiter data, one frame per hour of the year (frame 1 is 1 January 00:00 UT), in a north-up
+// and a south-up set per year; the 730 px JPEG (~110 KB) is decoded by the ROM's TJpgDec and averaged 2x2 to IMG_PX.
+// UI-60c: NASA retired the Dial-A-Moon API in December 2026 (it redirects to the SVS home page) and its hourly table
+// (mooninfo_YYYY.json) with it, so the frame's address is built here and the phase, age and distance are computed.
+// A year's set ids: built in, or read from NASA's page for the year (moon_set_ids).
+struct MoonSets { int16_t year; uint16_t north, south; };
+constexpr MoonSets MOON_SETS[] = {{2026, 5587, 5588}, {2027, 5691, 5692}};
+inline MoonSets moon_found = {0, 0, 0};     // read from NASA's pages this boot
+inline double moon_lookup_t[2] = {-1e9, -1e9};  // when a page was last read in vain (north, south)
+// NASA's page for a year (science.nasa.gov/svs/moon-phase-and-libration-YYYY, "-south-up" for the other set) links the
+// other set: '<a href="https://svs.gsfc.nasa.gov/5692">south-up version of this page</a>'. So the north set's id is
+// read from the south-up page and the south set's from the north page (one page, ~420 KB, streamed and not kept).
+inline uint16_t moon_set_id(int y, bool south, double now) {
+  for (const MoonSets &m : MOON_SETS)
+    if (m.year == y)
+      return south ? m.south : m.north;
+  if (moon_found.year == y && (south ? moon_found.south : moon_found.north))
+    return south ? moon_found.south : moon_found.north;
+  if (now - moon_lookup_t[south] < 3600)
+    return 0;  // looked in vain within the hour
+  char url[96];
+  snprintf(url, sizeof(url), "https://science.nasa.gov/svs/moon-phase-and-libration-%04d%s/", y, south ? "" : "-south-up");
+  const char *want = south ? "\">south-up version" : "\">north-up version";
+  constexpr const char *HREF = "svs.gsfc.nasa.gov/";
+  constexpr size_t TAIL = 64;
+  size_t keep = 0;  // json_buf holds the last TAIL bytes of the page before each new chunk
+  unsigned id = 0;
+  bool stop = false;
+  http_stream(url, "Moon set", [&](const char *d, int k) {
+    if (stop || k <= 0 || keep + (size_t) k + 1 > JSON_BUF)
+      return;
+    memcpy(json_buf + keep, d, k);
+    const size_t n = keep + k;
+    json_buf[n] = 0;
+    for (const char *w = strstr(json_buf, want); w && !stop; w = strstr(w + 1, want)) {
+      const char *q = w;  // back over the digits to the host
+      while (q > json_buf && q[-1] >= '0' && q[-1] <= '9')
+        q--;
+      if (q != w && q - json_buf >= (ptrdiff_t) strlen(HREF) && strncmp(q - strlen(HREF), HREF, strlen(HREF)) == 0 &&
+          w - q <= 5) {
+        id = (unsigned) atoi(q);
+        stop = true;
+      }
+    }
+    keep = std::min(n, TAIL);
+    memmove(json_buf, json_buf + n - keep, keep);
+  }, &stop);
+  if (id == 0 || id > 99999) {
+    moon_lookup_t[south] = now;
+    ESP_LOGW(TAG, "Moon set: no %s set named for %d", south ? "south-up" : "north-up", y);
+    return 0;
+  }
+  if (moon_found.year != y)
+    moon_found = {(int16_t) y, 0, 0};
+  (south ? moon_found.south : moon_found.north) = (uint16_t) id;
+  ESP_LOGI(TAG, "Moon set for %d (%s): %u", y, south ? "south-up" : "north-up", id);
+  return (uint16_t) id;
+}
 inline const char *moon_image(ImageInfo &info, uint16_t *work, double now, char *e, size_t en) {
   img_stage = STG_LIST;
   const int64_t hr = (int64_t) floor(now / 3600.0) * 3600;
@@ -3212,36 +3286,25 @@ inline const char *moon_image(ImageInfo &info, uint16_t *work, double now, char 
   const unsigned doe = (unsigned) (z - era * 146097);
   const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
   const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-  const unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+  const unsigned m = mp < 10 ? mp + 3 : mp - 9;
   const int y = (int) (yoe + era * 400 + (m <= 2));
-  char api[80];
-  snprintf(api, sizeof(api), "https://svs.gsfc.nasa.gov/api/dialamoon/%04d-%02u-%02uT%02d:00", y % 10000, m, d,
-           (int) ((hr % 86400) / 3600));
-  const int len = http_get(api, json_buf, JSON_BUF, "Moon image info");
-  if (len <= 0)
-    return "could not reach NASA";
-  JsonDocument filter;
-  filter["image"]["url"] = true;
-  filter["su_image"]["url"] = true;
-  filter["phase"] = true;
-  filter["age"] = true;
-  filter["distance"] = true;
-  JsonDocument doc(&psram_alloc);
-  if (deserializeJson(doc, json_buf, (size_t) len, DeserializationOption::Filter(filter)))
-    return "unreadable answer from NASA";
   info.south_up = jc.lat < 0;
-  static char url[200];
-  copy_cstr(url, sizeof(url), (info.south_up ? doc["su_image"]["url"] : doc["image"]["url"]) | "");
-  if (strncmp(url, "http://svs.gsfc.nasa.gov/", 25) == 0) {  // NASA now names the picture with http://; the site serves https too
-    memmove(url + 8, url + 7, strlen(url + 7) + 1);
-    memcpy(url, "https://", 8);
+  const uint16_t set = moon_set_id(y, info.south_up, now);
+  if (set == 0) {
+    snprintf(e, en, "NASA has no Moon pictures for %d yet", y);
+    return e;
   }
-  if (strncmp(url, "https://", 8) != 0)
-    return "NASA sent no picture";
+  const long frame = (long) ((hr - days_from_civil(y, 1, 1) * 86400) / 3600) + 1;
+  static char url[200];
+  snprintf(url, sizeof(url),
+           "https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a%06u/a%06u/frames/730x730_1x1_30p.jpg/"
+           "_jcr_content/items/moon.%04ld.jpg",
+           (unsigned) (set / 100 * 100), (unsigned) set, frame);
   info.obs = (double) hr;
-  info.phase = doc["phase"] | NAN;
-  info.age = doc["age"] | NAN;
-  info.dist_km = doc["distance"] | NAN;
+  const astro::SunMoon sm = astro::compute((double) hr, jc.lat, jc.lon, jc.alt_m);
+  info.phase = std::max(0.0f, std::min(1.0f, sm.moon_illum)) * 100.0f;
+  info.age = (float) (((double) hr - astro::moon_phase_time((double) hr, 0, -1)) / 86400.0);
+  info.dist_km = (float) astro::moon_distance_km((double) hr);
   copy_cstr(info.src, sizeof(info.src), "NASA SVS");
   const double key = (double) hr + (info.south_up ? 0.5 : 0);
   if (key == img_have[IMG_MOON])
@@ -3454,8 +3517,10 @@ inline const char *allsky_image(ImageInfo &info, uint16_t *work, char *e, size_t
     };
     char url[96];
     snprintf(url, sizeof(url), "%ssrc/checkLive.php?cam=poker-flat", ALLSKY_BASE);
-    http_stream(url, "all-sky list", [&](const char *d, int len) { ls.feed(d, len); }, &stop);
+    const HttpResult lr = http_stream(url, "all-sky list", [&](const char *d, int len) { ls.feed(d, len); }, &stop);
     ls.finish();
+    if (path[0] == 0 && lr.status != 200)
+      return http_err(lr, "the camera", e, en);  // the feed could not be read: say so, not "no picture named"
   }
   if (path[0] == 0 || strstr(path, "..") || !strstr(path, ".jpg"))
     return "no picture named by the camera";

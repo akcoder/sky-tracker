@@ -3529,12 +3529,36 @@ inline void draw_overlays(lv_layer_t *layer, const lv_area_t &clip, int ox, int 
     d.round_start = d.round_end = 1;
     d.opa = LV_OPA_COVER;
     d.color = lv_color_hex(mix(ui.arc_color, SKY_BG, 170));
+    // the ISS / Tiangong pass is dashed (the dash phase runs on along the whole path); Sun and Moon stay solid
+    const float DASH = 8, GAP = 6;
+    float phase = 0;
     for (size_t i = 0; i + 1 < ui.arc.size(); i++) {
-      d.p1.x = (lv_value_precise_t) (ox + ui.arc[i].x);
-      d.p1.y = (lv_value_precise_t) (oy + ui.arc[i].y);
-      d.p2.x = (lv_value_precise_t) (ox + ui.arc[i + 1].x);
-      d.p2.y = (lv_value_precise_t) (oy + ui.arc[i + 1].y);
-      lv_draw_line(layer, &d);
+      const float x1 = ox + ui.arc[i].x, y1 = oy + ui.arc[i].y, x2 = ox + ui.arc[i + 1].x, y2 = oy + ui.arc[i + 1].y;
+      if (!ui.arc_rise_dot) {
+        d.p1.x = (lv_value_precise_t) x1;
+        d.p1.y = (lv_value_precise_t) y1;
+        d.p2.x = (lv_value_precise_t) x2;
+        d.p2.y = (lv_value_precise_t) y2;
+        lv_draw_line(layer, &d);
+        continue;
+      }
+      const float len = sqrtf((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+      float pos = 0;
+      while (pos < len) {
+        const bool on = phase < DASH;
+        const float run = std::min(len - pos, (on ? DASH : DASH + GAP) - phase);
+        if (on) {
+          d.p1.x = (lv_value_precise_t) (x1 + (x2 - x1) * pos / len);
+          d.p1.y = (lv_value_precise_t) (y1 + (y2 - y1) * pos / len);
+          d.p2.x = (lv_value_precise_t) (x1 + (x2 - x1) * (pos + run) / len);
+          d.p2.y = (lv_value_precise_t) (y1 + (y2 - y1) * (pos + run) / len);
+          lv_draw_line(layer, &d);
+        }
+        pos += run;
+        phase += run;
+        if (phase >= DASH + GAP)
+          phase = 0;
+      }
     }
     lv_draw_rect_dsc_t r;
     lv_draw_rect_dsc_init(&r);

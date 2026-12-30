@@ -14,7 +14,8 @@ struct HostHttp;
 typedef HostHttp *esp_http_client_handle_t;
 enum esp_http_client_event_id_t { HTTP_EVENT_ERROR = 0, HTTP_EVENT_ON_CONNECTED, HTTP_EVENT_HEADERS_SENT, HTTP_EVENT_ON_HEADER, HTTP_EVENT_ON_DATA, HTTP_EVENT_ON_FINISH, HTTP_EVENT_DISCONNECTED };
 struct esp_http_client_event_t { esp_http_client_event_id_t event_id; esp_http_client_handle_t client; void *data; int data_len; void *user_data; char *header_key; char *header_value; };
-struct esp_http_client_config_t { const char *url; esp_err_t (*crt_bundle_attach)(void *); int timeout_ms; int buffer_size; int buffer_size_tx; bool keep_alive_enable; esp_err_t (*event_handler)(esp_http_client_event_t *); const char *user_agent; };
+enum esp_http_client_proto_ver_t { ESP_HTTP_CLIENT_TLS_VER_ANY = 0, ESP_HTTP_CLIENT_TLS_VER_TLS_1_2 = 1 };
+struct esp_http_client_config_t { const char *url; esp_err_t (*crt_bundle_attach)(void *); int timeout_ms; int buffer_size; int buffer_size_tx; bool keep_alive_enable; esp_err_t (*event_handler)(esp_http_client_event_t *); const char *user_agent; esp_http_client_proto_ver_t tls_version; };
 struct HostHttp { bool reused = false; std::string body; size_t pos = 0; int status = 200; bool chunked = false; std::string lm; esp_err_t (*ev)(esp_http_client_event_t *) = nullptr; };
 extern std::map<std::string, std::string> host_http_bodies;
 inline std::map<std::string, std::string> host_http_last_modified;  // URL substring -> Last-Modified
